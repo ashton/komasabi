@@ -20,14 +20,18 @@ use std::sync::Arc;
 use iced::animation::{Animation, Easing};
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, key::Named};
+use iced::mouse::ScrollDelta;
 use iced::time::{Duration, Instant};
+use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::{
-    Row, button, column, container, float, image, mouse_area, opaque, progress_bar, responsive,
-    row, space, stack, svg, text,
+    Id, Row, button, column, container, float, image, mouse_area, opaque, pick_list, progress_bar,
+    responsive, row, scrollable, space, stack, svg, text,
 };
 use iced::window;
 use iced::{
-    Border, Color, ContentFit, Element, Length::Fill, Radians, Rotation, Subscription, Task, Vector,
+    Border, Color, ContentFit, Element, Length::Fill, Radians, Rotation, Size, Subscription, Task,
+    Vector,
 };
 
 mod swipe;
@@ -80,6 +84,11 @@ const THUMB_RADIUS: usize = 12;
 /// How many thumbnails decode at once. Each decodes a whole page first, so
 /// this bounds the memory a strip full of them takes to fill.
 const THUMB_LOADS: usize = 2;
+/// The scrollable a page that overflows the window (in [`Fit::Cover`] or
+/// [`Fit::Original`]) is panned in.
+const PAGE_SCROLL: Id = Id::new("page");
+/// How far one notch of a mouse wheel pans an overflowing page.
+const WHEEL_LINE: f32 = 60.0;
 
 /// Runs the reader window until it's closed. `args` are the reader's own
 /// arguments, without the program name (or the host's subcommand) in front.
@@ -111,12 +120,14 @@ enum Fit {
 }
 
 impl Fit {
-    fn content_fit(self) -> ContentFit {
-        match self {
-            Fit::Contain => ContentFit::Contain,
-            Fit::Cover => ContentFit::Cover,
-            Fit::Original => ContentFit::None,
-        }
+    /// The modes the top bar's select offers. [`Fit::Original`] is only
+    /// reached with the `F` key.
+    const CHOICES: [Fit; 2] = [Fit::Contain, Fit::Cover];
+
+    /// Whether the page can be larger than the window in this mode, and is
+    /// then panned rather than centred.
+    fn overflows(self) -> bool {
+        self != Fit::Contain
     }
 
     fn next(self) -> Fit {
@@ -125,6 +136,16 @@ impl Fit {
             Fit::Cover => Fit::Original,
             Fit::Original => Fit::Contain,
         }
+    }
+}
+
+impl std::fmt::Display for Fit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Fit::Contain => "Fit",
+            Fit::Cover => "Fill",
+            Fit::Original => "Original",
+        })
     }
 }
 
@@ -159,6 +180,9 @@ struct Reader {
     zoom: f32,
     rotation_quarters: u8,
     fit: Fit,
+    /// Whether the top bar's fit select has its menu open, which keeps the
+    /// bars up until it closes.
+    fit_menu_open: bool,
     /// Emits events to the host; disabled until the socket connects (`Connected`)
     /// and in standalone mode.
     events: EventHandle,
@@ -251,6 +275,12 @@ enum Message {
     ZoomReset,
     Rotate,
     CycleFit,
+    /// A fit mode was picked in the top bar's select.
+    SetFit(Fit),
+    /// The fit select's menu opened (`true`) or closed.
+    FitMenu(bool),
+    /// The wheel was turned over a page that overflows the window, to pan it.
+    Pan(ScrollDelta),
     /// A background load for page `index` of session number `session`
     /// finished; `None` if it couldn't be read or decoded.
     PageLoaded {
@@ -353,6 +383,7 @@ impl Reader {
             zoom: 1.0,
             rotation_quarters: 0,
             fit: Fit::Contain,
+            fit_menu_open: false,
             events: EventHandle::disabled(),
             events_socket,
             error: None,
@@ -437,9 +468,31 @@ impl Reader {
                 self.rotation_quarters = (self.rotation_quarters + 1) % 4;
                 Task::none()
             }
-            Message::CycleFit => {
-                self.fit = self.fit.next();
-                Task::none()
+            Message::CycleFit => self.set_fit(self.fit.next()),
+            Message::SetFit(fit) => {
+                // Picking an option closes the menu without a `FitMenu(false)`.
+                self.fit_menu_open = false;
+                Task::batch([self.set_fit(fit), self.keep_chrome()])
+            }
+            Message::FitMenu(open) => {
+                self.fit_menu_open = open;
+                if open {
+                    Task::none()
+                } else {
+                    // The bars stay up a while after the menu closes.
+                    self.keep_chrome()
+                }
+            }
+            Message::Pan(delta) => {
+                if !self.fit.overflows() {
+                    return Task::none();
+                }
+                let (x, y) = match delta {
+                    ScrollDelta::Lines { x, y } => (x * WHEEL_LINE, y * WHEEL_LINE),
+                    ScrollDelta::Pixels { x, y } => (x, y),
+                };
+                // Turning the wheel down (negative) moves on down the page.
+                operation::scroll_by(PAGE_SCROLL, AbsoluteOffset { x: -x, y: -y })
             }
             Message::PageLoaded {
                 session,
@@ -522,7 +575,7 @@ impl Reader {
                 }
             }
             Message::HideChrome(shown) => {
-                if shown == self.chrome_shown && self.chrome.value() {
+                if shown == self.chrome_shown && self.chrome.value() && !self.fit_menu_open {
                     self.now = Instant::now();
                     self.chrome.go_mut(false, self.now);
                 }
@@ -598,7 +651,7 @@ impl Reader {
                     self.events
                         .send(ReaderEvent::ShowingPage { page: self.current });
                 }
-                self.ensure_loaded()
+                Task::batch([self.ensure_loaded(), self.page_to_start()])
             }
             ReaderCommand::PageReady { index } => {
                 self.ready.insert(index);
@@ -712,13 +765,32 @@ impl Reader {
         self.strip_scroll = None;
         self.cache.touch(target);
         self.events.send(ReaderEvent::ShowingPage { page: target });
-        let load = self.ensure_loaded();
+        let load = Task::batch([self.ensure_loaded(), self.page_to_start()]);
         if self.chrome.value() {
             // Turning pages with the panel up keeps it up, its strip following
             // along.
             Task::batch([load, self.keep_chrome(), self.load_thumbnails()])
         } else {
             load
+        }
+    }
+
+    /// Switches to the `fit` mode, back at the zoom that mode starts from and
+    /// with the page at its start: centred whole for [`Fit::Contain`], its top
+    /// left corner in the window's for the modes it can overflow in.
+    fn set_fit(&mut self, fit: Fit) -> Task<Message> {
+        self.fit = fit;
+        self.zoom = 1.0;
+        self.page_to_start()
+    }
+
+    /// Pans an overflowing page back to its top left corner, where reading
+    /// it starts. Nothing to do in [`Fit::Contain`], where it's all in view.
+    fn page_to_start(&self) -> Task<Message> {
+        if self.fit.overflows() {
+            operation::snap_to(PAGE_SCROLL, RelativeOffset::START)
+        } else {
+            Task::none()
         }
     }
 
@@ -852,20 +924,7 @@ impl Reader {
         let page: Element<'_, Message> = if let Some(error) = &self.error {
             message_screen(error)
         } else if let Some(handle) = self.cache.peek(self.current) {
-            container(
-                image(handle.clone())
-                    .width(Fill)
-                    .height(Fill)
-                    .content_fit(self.fit.content_fit())
-                    .rotation(Rotation::Solid(Radians(
-                        self.rotation_quarters as f32 * std::f32::consts::FRAC_PI_2,
-                    )))
-                    .scale(self.zoom),
-            )
-            .center_x(Fill)
-            .center_y(Fill)
-            .clip(true)
-            .into()
+            self.page(handle)
         } else if self.pages.is_empty() {
             // Nothing to show: either still waiting on the host's session, or a
             // genuinely empty standalone folder.
@@ -881,7 +940,9 @@ impl Reader {
             message_screen("could not load this page")
         };
 
-        let mut layers = stack![page, touch_zones()].width(Fill).height(Fill);
+        let mut layers = stack![page, touch_zones(self.fit.overflows())]
+            .width(Fill)
+            .height(Fill);
         if let Some(chrome) = self.chrome() {
             layers = layers.push(chrome);
         }
@@ -889,6 +950,62 @@ impl Reader {
             layers = layers.push(popup);
         }
         layers.into()
+    }
+
+    /// The current page, decoded into `handle`. In [`Fit::Contain`] it's
+    /// scaled whole into the window and centred, and zoomed about its centre.
+    /// Otherwise it's laid out at its full size, which may overflow the
+    /// window, in a scrollable the wheel pans (see [`Message::Pan`]) that
+    /// starts at its top left corner. It's centred along any side it doesn't
+    /// fill.
+    fn page<'a>(&'a self, handle: &'a image::Handle) -> Element<'a, Message> {
+        let rotation = Rotation::Solid(Radians(
+            self.rotation_quarters as f32 * std::f32::consts::FRAC_PI_2,
+        ));
+        let picture = move || image(handle.clone()).rotation(rotation);
+
+        let pixels = match handle {
+            image::Handle::Rgba { width, height, .. } if *width > 0 && *height > 0 => {
+                Some(Size::new(*width as f32, *height as f32))
+            }
+            _ => None,
+        };
+        let (true, Some(pixels)) = (self.fit.overflows(), pixels) else {
+            return container(
+                picture()
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(ContentFit::Contain)
+                    .scale(self.zoom),
+            )
+            .center(Fill)
+            .clip(true)
+            .into();
+        };
+
+        let (fit, zoom, quarters) = (self.fit, self.zoom, self.rotation_quarters);
+        responsive(move |viewport| {
+            let size = page_size(fit, zoom, quarters, pixels, viewport);
+            let canvas = container(
+                picture()
+                    .width(size.width)
+                    .height(size.height)
+                    .content_fit(ContentFit::Contain),
+            )
+            .center_x(size.width.max(viewport.width))
+            .center_y(size.height.max(viewport.height));
+
+            scrollable(canvas)
+                .id(PAGE_SCROLL)
+                .direction(ScrollDirection::Both {
+                    vertical: Scrollbar::hidden(),
+                    horizontal: Scrollbar::hidden(),
+                })
+                .width(Fill)
+                .height(Fill)
+                .into()
+        })
+        .into()
     }
 
     /// Whether the bars are on screen, fully or partly (mid-slide).
@@ -909,10 +1026,13 @@ impl Reader {
         let shown: f32 = self.chrome.interpolate(0.0, 1.0, self.now);
         let hidden = 1.0 - shown;
 
-        let mut top = column![].width(Fill);
+        let mut top = row![].width(Fill).align_y(iced::Center);
         if let Some(header) = self.header() {
             top = top.push(header);
         }
+        let top = top
+            .push(space().width(Fill))
+            .push(container(self.fit_select()).padding([6, 8]));
 
         // `opaque` keeps a tap on a bar from reaching the page-turn zones
         // underneath it.
@@ -1007,6 +1127,45 @@ impl Reader {
             (None, None) => self.dir.file_name()?.to_string_lossy().into_owned(),
         };
         Some(container(text(title).size(14)).padding(8).into())
+    }
+
+    /// The select picking how the page is scaled into the window: "Fit"
+    /// ([`Fit::Contain`]) or "Fill" ([`Fit::Cover`]). It shows "Original"
+    /// while the `F` key has picked [`Fit::Original`], which it doesn't offer.
+    fn fit_select(&self) -> Element<'_, Message> {
+        let selected = Fit::CHOICES.contains(&self.fit).then_some(self.fit);
+        pick_list(Fit::CHOICES, selected, Message::SetFit)
+            .placeholder(Fit::Original.to_string())
+            .on_open(Message::FitMenu(true))
+            .on_close(Message::FitMenu(false))
+            .text_size(13)
+            .padding([4, 10])
+            .style(|_, status| {
+                let alpha = if matches!(
+                    status,
+                    pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+                ) {
+                    0.25
+                } else {
+                    0.12
+                };
+                pick_list::Style {
+                    text_color: Color::WHITE,
+                    placeholder_color: Color::WHITE,
+                    handle_color: Color::WHITE,
+                    background: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
+                    border: Border::default().rounded(6),
+                }
+            })
+            .menu_style(|_| iced::overlay::menu::Style {
+                background: Color::from_rgb(0.1, 0.1, 0.1).into(),
+                border: Border::default().rounded(6),
+                text_color: Color::WHITE,
+                selected_text_color: Color::WHITE,
+                selected_background: Color::from_rgb(0.25, 0.25, 0.25).into(),
+                shadow: iced::Shadow::default(),
+            })
+            .into()
     }
 
     /// The panel along the bottom: a fullscreen button in its corner, a strip
@@ -1231,17 +1390,23 @@ fn command_stream(socket_name: &String) -> impl Stream<Item = Message> + use<> {
 }
 
 /// Click/tap zones laid over the page: the left third turns back a page, the
-/// right third forward, and the middle third shows (or hides) the bars.
-fn touch_zones<'a>() -> Element<'a, Message> {
-    let zone = |message| {
-        mouse_area(space().width(Fill).height(Fill))
-            .on_press(message)
-            .interaction(iced::mouse::Interaction::Pointer)
+/// right third forward, and the middle third shows (or hides) the bars. With
+/// `pan`, the wheel over any of them pans the page (the scrollable under them
+/// wouldn't hear it under the outer thirds).
+fn touch_zones<'a>(pan: bool) -> Element<'a, Message> {
+    let area = move |message| {
+        let area = mouse_area(space().width(Fill).height(Fill)).on_press(message);
+        if pan {
+            area.on_scroll(Message::Pan)
+        } else {
+            area
+        }
     };
+    let zone = |message| area(message).interaction(iced::mouse::Interaction::Pointer);
 
     row![
         zone(Message::Prev),
-        mouse_area(space().width(Fill).height(Fill)).on_press(Message::ToggleChrome),
+        area(Message::ToggleChrome),
         zone(Message::Next)
     ]
     .width(Fill)
@@ -1277,6 +1442,28 @@ fn strip_window(current: usize, len: usize, capacity: usize) -> (usize, usize) {
         .saturating_sub(capacity / 2)
         .min(len.saturating_sub(capacity));
     (start, (start + capacity).min(len))
+}
+
+/// The size a page of `pixels` (unrotated) is laid out at in a `viewport` in
+/// the `fit` mode, turned by `quarters` quarter turns and scaled by `zoom`:
+/// covering the viewport, cropped along one side, in [`Fit::Cover`]; its own
+/// size in [`Fit::Original`]; all of it inside in [`Fit::Contain`].
+fn page_size(fit: Fit, zoom: f32, quarters: u8, pixels: Size, viewport: Size) -> Size {
+    let turned = if quarters % 2 == 1 {
+        Size::new(pixels.height, pixels.width)
+    } else {
+        pixels
+    };
+    let (across, down) = (
+        viewport.width / turned.width,
+        viewport.height / turned.height,
+    );
+    let scale = match fit {
+        Fit::Contain => across.min(down),
+        Fit::Cover => across.max(down),
+        Fit::Original => 1.0,
+    };
+    turned * (scale * zoom)
 }
 
 /// A reading time as `mm:ss`, or `h:mm:ss` from an hour on.
@@ -2149,6 +2336,128 @@ mod tests {
             let _ = reader.update(Message::ZoomOut);
         }
         assert!(reader.zoom >= MIN_ZOOM);
+    }
+
+    #[test]
+    fn fill_covers_the_window_and_fit_shows_the_whole_page() {
+        let page = Size::new(1000.0, 1500.0);
+        let window = Size::new(900.0, 600.0);
+
+        assert_eq!(
+            page_size(Fit::Cover, 1.0, 0, page, window),
+            Size::new(900.0, 1350.0),
+            "as wide as the window, taller than it"
+        );
+        assert_eq!(
+            page_size(Fit::Contain, 1.0, 0, page, window),
+            Size::new(400.0, 600.0)
+        );
+        assert_eq!(page_size(Fit::Original, 2.0, 0, page, window), page * 2.0);
+        assert_eq!(
+            page_size(Fit::Cover, 1.0, 1, Size::new(600.0, 1200.0), window),
+            Size::new(1200.0, 600.0),
+            "turned on its side, as tall as the window, wider than it"
+        );
+    }
+
+    #[test]
+    fn picking_a_fit_mode_resets_the_zoom() {
+        let mut reader = reader_with(1);
+        let _ = reader.update(Message::ZoomIn);
+
+        let _ = reader.update(Message::SetFit(Fit::Cover));
+        assert_eq!(reader.fit, Fit::Cover);
+        assert_eq!(reader.zoom, 1.0);
+
+        let _ = reader.update(Message::ZoomOut);
+        let _ = reader.update(Message::SetFit(Fit::Contain));
+        assert_eq!(reader.fit, Fit::Contain);
+        assert_eq!(reader.zoom, 1.0);
+    }
+
+    #[test]
+    fn the_top_bar_selects_fit_or_fill() {
+        let mut reader = reader_with(3);
+        show_chrome(&mut reader);
+
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(900.0, 600.0),
+            reader.view(),
+        );
+        // The select sits at the right end of the top bar, its menu opening
+        // under it: "Fit", then "Fill". (It draws its own text, so the
+        // simulator can't find it by label.)
+        ui.point_at(iced::Point::new(870.0, 18.0));
+        let _ = ui.simulate(iced_test::simulator::click());
+        // The menu picks the option the pointer last moved over.
+        let fill = iced::Point::new(870.0, 70.0);
+        ui.point_at(fill);
+        let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: fill,
+        })]);
+        let _ = ui.simulate(iced_test::simulator::click());
+        let messages: Vec<_> = ui
+            .into_messages()
+            .map(|message| format!("{message:?}"))
+            .collect();
+        assert_eq!(messages, ["FitMenu(true)", "SetFit(Cover)"]);
+
+        assert_eq!(Fit::CHOICES.map(|fit| fit.to_string()), ["Fit", "Fill"]);
+        assert_eq!(Fit::Original.to_string(), "Original");
+    }
+
+    #[test]
+    fn the_bars_stay_up_while_the_fit_menu_is_open() {
+        let mut reader = reader_with(3);
+        show_chrome(&mut reader);
+        let _ = reader.update(Message::FitMenu(true));
+
+        let _ = reader.update(Message::HideChrome(reader.chrome_shown));
+        assert!(reader.chrome.value());
+
+        // Closing it restarts the timer.
+        let _ = reader.update(Message::FitMenu(false));
+        let _ = reader.update(Message::HideChrome(reader.chrome_shown));
+        assert!(!reader.chrome.value());
+
+        // Picking an option closes it too, though the select doesn't say so.
+        show_chrome(&mut reader);
+        let _ = reader.update(Message::FitMenu(true));
+        let _ = reader.update(Message::SetFit(Fit::Cover));
+        let _ = reader.update(Message::HideChrome(reader.chrome_shown));
+        assert!(!reader.chrome.value());
+    }
+
+    #[test]
+    fn the_wheel_pans_the_page_only_when_it_can_overflow() {
+        use iced::mouse::Event::WheelScrolled;
+        let wheel_at = |reader: &Reader, x: f32| {
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(900.0, 600.0),
+                reader.view(),
+            );
+            ui.point_at(iced::Point::new(x, 300.0));
+            let _ = ui.simulate([iced::Event::Mouse(WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            })]);
+            ui.into_messages()
+                .map(|message| format!("{message:?}"))
+                .collect::<Vec<_>>()
+        };
+
+        let mut reader = reader_with(3);
+        assert!(wheel_at(&reader, 100.0).is_empty());
+
+        let _ = reader.update(Message::SetFit(Fit::Cover));
+        for x in [100.0, 450.0, 800.0] {
+            assert_eq!(
+                wheel_at(&reader, x),
+                ["Pan(Lines { x: 0.0, y: -1.0 })"],
+                "at {x}"
+            );
+        }
     }
 
     #[test]
