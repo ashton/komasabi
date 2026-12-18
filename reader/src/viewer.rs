@@ -30,14 +30,15 @@ use iced::widget::{
 };
 use iced::window;
 use iced::{
-    Border, Color, ContentFit, Element, Length::Fill, Radians, Rotation, Size, Subscription, Task,
-    Vector,
+    Border, Color, ContentFit, Element, Length::Fill, Radians, Rectangle, Rotation, Size,
+    Subscription, Task, Vector,
 };
 
 mod swipe;
 
 use swipe::swipe;
 
+use crate::panels::{Panel, ReadingDirection, detect_panels};
 use crate::{
     AdjacentEntry, Direction, EntryKind, EventSender, ReaderCommand, ReaderEvent, ReaderLink,
 };
@@ -89,6 +90,9 @@ const THUMB_LOADS: usize = 2;
 const PAGE_SCROLL: Id = Id::new("page");
 /// How far one notch of a mouse wheel pans an overflowing page.
 const WHEEL_LINE: f32 = 60.0;
+/// The margin left around a panel shown on its own, as a fraction of its
+/// page's longer side: detected panels are tight around their ink.
+const PANEL_PADDING: f32 = 0.015;
 
 /// Runs the reader window until it's closed. `args` are the reader's own
 /// arguments, without the program name (or the host's subcommand) in front.
@@ -117,26 +121,39 @@ enum Fit {
     Cover,
     /// Native pixel size.
     Original,
+    /// One panel at a time, scaled whole into the viewport. Page turns step
+    /// through the page's panels before turning the page.
+    Panels,
 }
 
 impl Fit {
     /// The modes the top bar's select offers. [`Fit::Original`] is only
     /// reached with the `F` key.
-    const CHOICES: [Fit; 2] = [Fit::Contain, Fit::Cover];
+    const CHOICES: [Fit; 3] = [Fit::Contain, Fit::Cover, Fit::Panels];
 
     /// Whether the page can be larger than the window in this mode, and is
     /// then panned rather than centred.
     fn overflows(self) -> bool {
-        self != Fit::Contain
+        matches!(self, Fit::Cover | Fit::Original)
     }
 
     fn next(self) -> Fit {
         match self {
             Fit::Contain => Fit::Cover,
-            Fit::Cover => Fit::Original,
+            Fit::Cover => Fit::Panels,
+            Fit::Panels => Fit::Original,
             Fit::Original => Fit::Contain,
         }
     }
+}
+
+/// Which of the current page's panels [`Fit::Panels`] shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelAt {
+    Index(usize),
+    /// The last one, however many the page turns out to have: where reading
+    /// lands when it goes back onto a page, maybe before its panels are known.
+    Last,
 }
 
 impl std::fmt::Display for Fit {
@@ -145,6 +162,7 @@ impl std::fmt::Display for Fit {
             Fit::Contain => "Fit",
             Fit::Cover => "Fill",
             Fit::Original => "Original",
+            Fit::Panels => "Panels",
         })
     }
 }
@@ -183,6 +201,11 @@ struct Reader {
     /// Whether the top bar's fit select has its menu open, which keeps the
     /// bars up until it closes.
     fit_menu_open: bool,
+    /// The panels found on each page decoded this session, in reading order
+    /// (none for a blank page). Found as the page is decoded.
+    panels: HashMap<usize, Vec<Panel>>,
+    /// The panel shown in [`Fit::Panels`]. Back to the first on a page turn.
+    panel: PanelAt,
     /// Emits events to the host; disabled until the socket connects (`Connected`)
     /// and in standalone mode.
     events: EventHandle,
@@ -288,6 +311,8 @@ enum Message {
         index: usize,
         handle: Option<image::Handle>,
         thumbnail: Option<image::Handle>,
+        /// The page's panels, in reading order.
+        panels: Vec<Panel>,
     },
     /// A page's thumbnail in the bottom panel was clicked.
     GoTo(usize),
@@ -384,6 +409,8 @@ impl Reader {
             rotation_quarters: 0,
             fit: Fit::Contain,
             fit_menu_open: false,
+            panels: HashMap::new(),
+            panel: PanelAt::Index(0),
             events: EventHandle::disabled(),
             events_socket,
             error: None,
@@ -499,6 +526,7 @@ impl Reader {
                 index,
                 handle,
                 thumbnail,
+                panels,
             } => {
                 if session != self.session {
                     // A page of the entry the user has since moved on from.
@@ -507,6 +535,7 @@ impl Reader {
                 self.inflight.remove(&index);
                 if let Some(handle) = handle {
                     self.cache.insert(index, handle);
+                    self.panels.insert(index, panels);
                 }
                 // Decoding the page made its thumbnail too, so the strip
                 // doesn't decode it again.
@@ -628,12 +657,20 @@ impl Reader {
                     self.cache = PageCache::new(CACHE_CAPACITY);
                     self.inflight.clear();
                     self.thumbnails.clear();
+                    self.panels.clear();
                 }
                 // Thumbnails still decoding belong to the session ending here,
                 // and will be dropped when they land.
                 self.thumbnails_inflight.clear();
                 self.strip_scroll = None;
                 self.session += 1;
+                // The previous entry opens on its last page, and so on that
+                // page's last panel.
+                self.panel = if self.opening == Some(Direction::Previous) {
+                    PanelAt::Last
+                } else {
+                    PanelAt::Index(0)
+                };
                 self.reading_since = Instant::now();
                 self.now = self.reading_since;
                 self.next = Adjacent::Unknown;
@@ -704,7 +741,9 @@ impl Reader {
     /// A page turn in `direction`. Within the entry it just turns the page. At
     /// that end of a hosted session it pops up what lies beyond instead, and a
     /// second turn the same way opens it. A turn the other way while the popup
-    /// is up only closes it.
+    /// is up only closes it. In [`Fit::Panels`] it moves to the next (or
+    /// previous) panel first, and only turns the page from its last (or
+    /// first) one, going back onto the previous page's last panel.
     fn turn(&mut self, direction: Direction) -> Task<Message> {
         if self.opening.is_some() {
             return Task::none();
@@ -721,6 +760,17 @@ impl Reader {
             None => {}
         }
 
+        if let Some((index, count)) = self.panel_position() {
+            let step = match direction {
+                Direction::Next => (index + 1 < count).then_some(index + 1),
+                Direction::Previous => index.checked_sub(1),
+            };
+            if let Some(index) = step {
+                self.panel = PanelAt::Index(index);
+                return Task::none();
+            }
+        }
+
         if self.events_socket.is_some() && self.at_end(direction) {
             self.popup = Some(direction);
             return Task::none();
@@ -728,8 +778,31 @@ impl Reader {
 
         match direction {
             Direction::Next => self.go_to(self.current + 1),
-            Direction::Previous => self.go_to(self.current.saturating_sub(1)),
+            Direction::Previous => {
+                let from = self.current;
+                let task = self.go_to(from.saturating_sub(1));
+                if self.current != from {
+                    self.panel = PanelAt::Last;
+                }
+                task
+            }
         }
+    }
+
+    /// In [`Fit::Panels`], the panel shown and how many the current page has.
+    /// `None` in the other modes, and while the page's panels aren't known or
+    /// it has none, when the whole page shows instead.
+    fn panel_position(&self) -> Option<(usize, usize)> {
+        if self.fit != Fit::Panels {
+            return None;
+        }
+        let count = self.panels.get(&self.current)?.len();
+        let last = count.checked_sub(1)?;
+        let index = match self.panel {
+            PanelAt::Index(index) => index.min(last),
+            PanelAt::Last => last,
+        };
+        Some((index, count))
     }
 
     /// Asks the host to open the entry on the `direction` side, if it offered
@@ -762,6 +835,7 @@ impl Reader {
         }
 
         self.current = target;
+        self.panel = PanelAt::Index(0);
         self.strip_scroll = None;
         self.cache.touch(target);
         self.events.send(ReaderEvent::ShowingPage { page: target });
@@ -781,6 +855,7 @@ impl Reader {
     fn set_fit(&mut self, fit: Fit) -> Task<Message> {
         self.fit = fit;
         self.zoom = 1.0;
+        self.panel = PanelAt::Index(0);
         self.page_to_start()
     }
 
@@ -954,6 +1029,8 @@ impl Reader {
 
     /// The current page, decoded into `handle`. In [`Fit::Contain`] it's
     /// scaled whole into the window and centred, and zoomed about its centre.
+    /// [`Fit::Panels`] does the same with the panel being read, cropped out
+    /// with a little margin, but doesn't turn it.
     /// Otherwise it's laid out at its full size, which may overflow the
     /// window, in a scrollable the wheel pans (see [`Message::Pan`]) that
     /// starts at its top left corner. It's centred along any side it doesn't
@@ -970,6 +1047,24 @@ impl Reader {
             }
             _ => None,
         };
+
+        if let (Some((index, _)), image::Handle::Rgba { width, height, .. }) =
+            (self.panel_position(), handle)
+        {
+            let panel = self.panels[&self.current][index];
+            return container(
+                image(handle.clone())
+                    .crop(panel_region(panel, *width, *height))
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(ContentFit::Contain)
+                    .scale(self.zoom),
+            )
+            .center(Fill)
+            .clip(true)
+            .into();
+        }
+
         let (true, Some(pixels)) = (self.fit.overflows(), pixels) else {
             return container(
                 picture()
@@ -1202,11 +1297,15 @@ impl Reader {
             format!("Page: {} of {}", self.current + 1, self.pages.len())
         };
         let reading = self.now.saturating_duration_since(self.reading_since);
-        let info = row![
+        let mut info = row![
             text(format!("Time reading: {}", clock(reading))).size(13),
             space().width(Fill),
-            text(position).size(13),
-        ];
+        ]
+        .spacing(16);
+        if let Some((index, count)) = self.panel_position() {
+            info = info.push(text(format!("Panel: {} of {count}", index + 1)).size(13));
+        }
+        let info = info.push(text(position).size(13));
 
         container(column![corner, self.thumbnail_strip(), progress, info].spacing(12))
             .width(Fill)
@@ -1459,7 +1558,8 @@ fn page_size(fit: Fit, zoom: f32, quarters: u8, pixels: Size, viewport: Size) ->
         viewport.height / turned.height,
     );
     let scale = match fit {
-        Fit::Contain => across.min(down),
+        // A page `Panels` shows whole (its panels aren't known) fits inside.
+        Fit::Contain | Fit::Panels => across.min(down),
         Fit::Cover => across.max(down),
         Fit::Original => 1.0,
     };
@@ -1674,12 +1774,16 @@ fn message_screen(message: &str) -> Element<'_, Message> {
 /// block on disk I/O or image decoding.
 fn load_page_task(session: u64, index: usize, path: PathBuf) -> Task<Message> {
     Task::perform(on_thread(move || decode_page(&path)), move |decoded| {
-        let (handle, thumbnail) = decoded.unzip();
+        let (handle, thumbnail, panels) = match decoded {
+            Some((handle, thumbnail, panels)) => (Some(handle), Some(thumbnail), panels),
+            None => (None, None, Vec::new()),
+        };
         Message::PageLoaded {
             session,
             index,
             handle,
             thumbnail,
+            panels,
         }
     })
 }
@@ -1709,14 +1813,32 @@ async fn on_thread<T: Send + 'static>(
     rx.await.ok().flatten()
 }
 
-/// Reads and decodes a page file to RGBA, with its thumbnail for the strip.
-/// Hands the renderer finished pixels, so no decoding happens while drawing a
-/// frame. `None` (logged) if the file can't be read or decoded; the caller
-/// shows a placeholder.
-fn decode_page(path: &Path) -> Option<(image::Handle, image::Handle)> {
+/// Reads and decodes a page file to RGBA, with its thumbnail for the strip
+/// and its panels, for [`Fit::Panels`]. Hands the renderer finished pixels, so
+/// no decoding happens while drawing a frame. `None` (logged) if the file
+/// can't be read or decoded; the caller shows a placeholder.
+fn decode_page(path: &Path) -> Option<(image::Handle, image::Handle, Vec<Panel>)> {
     let page = decode(path)?;
     let thumbnail = rgba_handle(thumbnail_of(&page));
-    Some((rgba_handle(page), thumbnail))
+    // The reader isn't told whether it's reading manga.
+    let panels = detect_panels(&page, ReadingDirection::LeftToRight);
+    Some((rgba_handle(page), thumbnail, panels))
+}
+
+/// The part of a `width` by `height` page [`Fit::Panels`] shows for `panel`:
+/// the panel with [`PANEL_PADDING`] around it, within the page.
+fn panel_region(panel: Panel, width: u32, height: u32) -> Rectangle<u32> {
+    let pad = (PANEL_PADDING * width.max(height) as f32).round() as u32;
+    let x = panel.x.saturating_sub(pad);
+    let y = panel.y.saturating_sub(pad);
+    let right = (panel.x + panel.width + pad).min(width);
+    let bottom = (panel.y + panel.height + pad).min(height);
+    Rectangle {
+        x,
+        y,
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
+    }
 }
 
 /// A page shrunk to [`THUMB_DECODE_HEIGHT`], keeping its aspect ratio.
@@ -2403,7 +2525,10 @@ mod tests {
             .collect();
         assert_eq!(messages, ["FitMenu(true)", "SetFit(Cover)"]);
 
-        assert_eq!(Fit::CHOICES.map(|fit| fit.to_string()), ["Fit", "Fill"]);
+        assert_eq!(
+            Fit::CHOICES.map(|fit| fit.to_string()),
+            ["Fit", "Fill", "Panels"]
+        );
         assert_eq!(Fit::Original.to_string(), "Original");
     }
 
@@ -2458,6 +2583,173 @@ mod tests {
                 "at {x}"
             );
         }
+    }
+
+    /// A panel at (`x`, `y`), 100 px square.
+    fn square(x: u32, y: u32) -> Panel {
+        Panel {
+            x,
+            y,
+            width: 100,
+            height: 100,
+        }
+    }
+
+    /// Lands page `index`'s decode, with `panels` found on it.
+    fn land(reader: &mut Reader, index: usize, panels: Vec<Panel>) {
+        let _ = reader.update(Message::PageLoaded {
+            session: reader.session,
+            index,
+            handle: Some(fake_handle()),
+            thumbnail: Some(fake_handle()),
+            panels,
+        });
+    }
+
+    #[test]
+    fn panels_mode_steps_through_a_pages_panels_before_turning_it() {
+        let mut reader = reader_with(3);
+        land(&mut reader, 0, vec![square(0, 0), square(200, 0)]);
+        land(
+            &mut reader,
+            1,
+            vec![square(0, 0), square(0, 200), square(200, 200)],
+        );
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        assert_eq!(reader.panel_position(), Some((0, 2)));
+
+        let _ = reader.update(Message::Next);
+        assert_eq!((reader.current, reader.panel_position()), (0, Some((1, 2))));
+        let _ = reader.update(Message::Next);
+        assert_eq!(
+            (reader.current, reader.panel_position()),
+            (1, Some((0, 3))),
+            "on to the next page's first panel"
+        );
+
+        let _ = reader.update(Message::Prev);
+        assert_eq!(
+            (reader.current, reader.panel_position()),
+            (0, Some((1, 2))),
+            "back onto the previous page's last panel"
+        );
+        let _ = reader.update(Message::Prev);
+        let _ = reader.update(Message::Prev);
+        assert_eq!(
+            (reader.current, reader.panel_position()),
+            (0, Some((0, 2))),
+            "the first panel of the first page stays put"
+        );
+    }
+
+    #[test]
+    fn going_back_onto_a_page_not_decoded_yet_lands_on_its_last_panel() {
+        let mut reader = reader_with(3);
+        reader.current = 1;
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        land(&mut reader, 1, vec![square(0, 0)]);
+
+        let _ = reader.update(Message::Prev);
+        assert_eq!(reader.current, 0);
+        assert_eq!(reader.panel_position(), None, "the whole page meanwhile");
+        land(
+            &mut reader,
+            0,
+            vec![square(0, 0), square(200, 0), square(0, 200)],
+        );
+        assert_eq!(reader.panel_position(), Some((2, 3)));
+    }
+
+    #[test]
+    fn the_previous_entry_opens_on_its_last_panel() {
+        let mut reader = hosted_on_last_page(3);
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        let _ = reader.update(Message::First);
+        let _ = reader.update(offer(Direction::Previous, "Volume 4"));
+        let _ = reader.update(Message::Prev);
+        let _ = reader.update(Message::Prev);
+        assert_eq!(reader.opening, Some(Direction::Previous));
+
+        let _ = reader.update(Message::Command(ReaderCommand::OpenSession {
+            series: "One Piece".to_string(),
+            entry: "Volume 4".to_string(),
+            pages: 6,
+            kind: Some(EntryKind::Volume),
+            dir: Some(PathBuf::from("previous-volume")),
+            start_page: 5,
+        }));
+        land(&mut reader, 5, vec![square(0, 0), square(200, 0)]);
+        assert_eq!(reader.panel_position(), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_page_without_panels_turns_like_a_whole_page() {
+        let mut reader = reader_with(3);
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        land(&mut reader, 0, Vec::new());
+
+        assert_eq!(reader.panel_position(), None);
+        let _ = reader.update(Message::Next);
+        assert_eq!(reader.current, 1);
+    }
+
+    #[test]
+    fn panels_are_only_stepped_through_in_panels_mode() {
+        let mut reader = reader_with(2);
+        land(&mut reader, 0, vec![square(0, 0), square(200, 0)]);
+
+        assert_eq!(reader.panel_position(), None);
+        let _ = reader.update(Message::Next);
+        assert_eq!(reader.current, 1);
+    }
+
+    #[test]
+    fn a_thumbnail_click_opens_its_page_on_the_first_panel() {
+        let mut reader = reader_with(3);
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        land(&mut reader, 0, vec![square(0, 0), square(200, 0)]);
+        land(&mut reader, 2, vec![square(0, 0), square(200, 0)]);
+        let _ = reader.update(Message::Next);
+
+        let _ = reader.update(Message::GoTo(2));
+        assert_eq!(reader.panel_position(), Some((0, 2)));
+    }
+
+    #[test]
+    fn the_status_line_counts_panels_in_panels_mode() {
+        let mut reader = reader_with(3);
+        land(&mut reader, 0, vec![square(0, 0), square(200, 0)]);
+        show_chrome(&mut reader);
+        assert!(!shows(&reader, "Panel: 1 of 2"));
+
+        let _ = reader.update(Message::SetFit(Fit::Panels));
+        let _ = reader.update(Message::Next);
+        assert!(shows(&reader, "Panel: 2 of 2"));
+        assert!(shows(&reader, "Page: 1 of 3"));
+    }
+
+    #[test]
+    fn a_panel_is_shown_with_a_margin_within_its_page() {
+        // 1.5% of 2000 px: 30 px either side.
+        assert_eq!(
+            panel_region(square(500, 500), 1000, 2000),
+            Rectangle {
+                x: 470,
+                y: 470,
+                width: 160,
+                height: 160
+            }
+        );
+        assert_eq!(
+            panel_region(square(10, 1900), 1000, 2000),
+            Rectangle {
+                x: 0,
+                y: 1870,
+                width: 140,
+                height: 130
+            },
+            "cut off at the page's edges"
+        );
     }
 
     #[test]
@@ -2543,6 +2835,7 @@ mod tests {
             index: 1,
             handle: Some(fake_handle()),
             thumbnail: Some(fake_handle()),
+            panels: Vec::new(),
         });
 
         assert!(reader.cache.contains(1));
@@ -2560,6 +2853,7 @@ mod tests {
             index: 1,
             handle: None,
             thumbnail: None,
+            panels: Vec::new(),
         });
 
         assert!(!reader.cache.contains(1));
@@ -2812,6 +3106,7 @@ mod tests {
             index: 1,
             handle: Some(fake_handle()),
             thumbnail: Some(fake_handle()),
+            panels: Vec::new(),
         });
         assert!(!reader.cache.contains(1));
         assert!(!reader.thumbnails.contains_key(&1));

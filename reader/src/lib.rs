@@ -17,6 +17,7 @@ use interprocess::TryClone;
 use interprocess::local_socket::{GenericNamespaced, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
+pub mod panels;
 mod viewer;
 
 pub use viewer::run;

@@ -32,7 +32,9 @@ The workspace crates:
   or right to left for manga), for reading panel by panel. It's model-free: a recursive XY-cut along
   gutters of the page edge's dominant colour, with a second pass against a frame's colour (black
   gutters inside a white margin) and gutters that art bleeds into. Slanted or overlapping layouts
-  come out merged rather than split, though dark art on a black page can break into its bright bits. It isn't wired into the viewer yet. Check it on real pages with
+  come out merged rather than split, though dark art on a black page can break into its bright bits. The viewer runs it on
+  every page it decodes, for the top bar's "Panels" fit mode (`Fit::Panels`), which shows one panel at a time and steps
+  through them before turning the page (always left to right: the reader isn't told it's reading manga). Check it on real pages with
   `cargo run --release -p komasabi-reader --example panels -- [--rtl] --out <dir> <image>...`, which
   saves each page with its panels outlined, red first.
 
