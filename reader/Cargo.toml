@@ -18,7 +18,7 @@ name = "komasabi-reader"
 path = "src/main.rs"
 
 [dependencies]
-iced = { version = "0.14.0", features = ["image", "advanced"] }
+iced = { version = "0.14.0", features = ["image", "svg", "advanced"] }
 image = "0.25"
 interprocess = "2"
 serde = { version = "1", features = ["derive"] }

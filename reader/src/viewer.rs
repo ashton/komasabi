@@ -13,7 +13,7 @@
 //!   `PageReady`, and reports what's on screen back with `ShowingPage`. Omitted
 //!   for **standalone** runs, which just enumerate `<dir>` in filename order.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,11 +22,17 @@ use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, key::Named};
 use iced::time::{Duration, Instant};
 use iced::widget::{
-    button, column, container, float, image, mouse_area, opaque, row, space, stack, text,
+    Row, button, column, container, float, image, mouse_area, opaque, progress_bar, responsive,
+    row, space, stack, svg, text,
 };
+use iced::window;
 use iced::{
     Border, Color, ContentFit, Element, Length::Fill, Radians, Rotation, Subscription, Task, Vector,
 };
+
+mod swipe;
+
+use swipe::swipe;
 
 use crate::{
     AdjacentEntry, Direction, EntryKind, EventSender, ReaderCommand, ReaderEvent, ReaderLink,
@@ -52,6 +58,28 @@ const CHROME_SLIDE: Duration = Duration::from_millis(250);
 const POPUP_COVER_WIDTH: f32 = 150.0;
 const POPUP_COVER_HEIGHT: f32 = 225.0;
 const APP_ICON: &[u8] = include_bytes!("../assets/komasabi-icon.png");
+const CHEVRON_LEFT: &[u8] = include_bytes!("../assets/chevron-left.svg");
+const CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/chevron-right.svg");
+const FULLSCREEN: &[u8] = include_bytes!("../assets/fullscreen.svg");
+/// Size of a page's thumbnail in the bottom panel's strip, and of the current
+/// page's, which stands out larger. Thumbnails keep their page's aspect ratio
+/// within these bounds.
+const THUMB_WIDTH: f32 = 84.0;
+const THUMB_HEIGHT: f32 = 126.0;
+const CURRENT_THUMB_WIDTH: f32 = 112.0;
+const CURRENT_THUMB_HEIGHT: f32 = 168.0;
+const STRIP_SPACING: f32 = 14.0;
+/// How many pages the strip's arrows scroll it by.
+const STRIP_SCROLL: usize = 4;
+/// Height thumbnails are decoded at: twice the largest drawn, so they stay
+/// sharp on high-density screens.
+const THUMB_DECODE_HEIGHT: u32 = 2 * CURRENT_THUMB_HEIGHT as u32;
+/// How many pages either side of the current one get a thumbnail while the
+/// panel is up: more than a wide window's strip shows.
+const THUMB_RADIUS: usize = 12;
+/// How many thumbnails decode at once. Each decodes a whole page first, so
+/// this bounds the memory a strip full of them takes to fill.
+const THUMB_LOADS: usize = 2;
 
 /// Runs the reader window until it's closed. `args` are the reader's own
 /// arguments, without the program name (or the host's subcommand) in front.
@@ -96,14 +124,6 @@ impl Fit {
             Fit::Contain => Fit::Cover,
             Fit::Cover => Fit::Original,
             Fit::Original => Fit::Contain,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Fit::Contain => "Fit",
-            Fit::Cover => "Fill",
-            Fit::Original => "1:1",
         }
     }
 }
@@ -169,8 +189,19 @@ struct Reader {
     /// is ignored once a later tap has restarted (or cancelled) it.
     chrome_shown: u64,
     /// The time the view is drawn at, advanced every frame while the chrome
-    /// slides.
+    /// slides, and every second while it's up (for the reading clock).
     now: Instant,
+    /// When the entry being read was opened, for the "Time reading" clock.
+    reading_since: Instant,
+    /// Small versions of the pages, for the bottom panel's strip; `None` for a
+    /// page that couldn't be decoded. Loaded only while the panel is up.
+    thumbnails: HashMap<usize, Option<image::Handle>>,
+    /// Pages whose thumbnail is being decoded.
+    thumbnails_inflight: HashSet<usize>,
+    /// Where the user scrolled the strip with its arrows: the first page it
+    /// shows, and how many it showed then. `None` while it follows the
+    /// current page, as it does again once the page turns.
+    strip_scroll: Option<(usize, usize)>,
 }
 
 /// The entry on one side of the one being read, as far as the reader knows.
@@ -226,7 +257,27 @@ enum Message {
         session: u64,
         index: usize,
         handle: Option<image::Handle>,
+        thumbnail: Option<image::Handle>,
     },
+    /// A page's thumbnail in the bottom panel was clicked.
+    GoTo(usize),
+    /// The strip was scrolled `by` pages (positive towards the end of the
+    /// entry) with an arrow or a gesture, while `shown` pages fit on it.
+    ScrollStrip {
+        by: isize,
+        shown: usize,
+    },
+    /// A background thumbnail decode for page `index` of session `session`
+    /// finished; `None` if the page couldn't be read or decoded.
+    ThumbnailLoaded {
+        session: u64,
+        index: usize,
+        handle: Option<image::Handle>,
+    },
+    /// The bottom panel's fullscreen button was clicked.
+    ToggleFullscreen,
+    /// A second passed while the panel is up, to move its reading clock.
+    Tick(Instant),
     /// The user accepted the popup's offer, to read the entry it shows.
     OpenAdjacent,
     /// The user closed the popup, staying on the entry being read.
@@ -315,6 +366,10 @@ impl Reader {
                 .easing(Easing::EaseOutCubic),
             chrome_shown: 0,
             now: Instant::now(),
+            reading_since: Instant::now(),
+            thumbnails: HashMap::new(),
+            thumbnails_inflight: HashSet::new(),
+            strip_scroll: None,
         }
     }
 
@@ -390,6 +445,7 @@ impl Reader {
                 session,
                 index,
                 handle,
+                thumbnail,
             } => {
                 if session != self.session {
                     // A page of the entry the user has since moved on from.
@@ -399,6 +455,57 @@ impl Reader {
                 if let Some(handle) = handle {
                     self.cache.insert(index, handle);
                 }
+                // Decoding the page made its thumbnail too, so the strip
+                // doesn't decode it again.
+                self.thumbnails.insert(index, thumbnail);
+                Task::none()
+            }
+            Message::GoTo(index) => {
+                self.popup = None;
+                // The page clicked is on the strip, so the strip stays put.
+                let scroll = self.strip_scroll;
+                let task = self.go_to(index);
+                self.strip_scroll = scroll;
+                task
+            }
+            Message::ScrollStrip { by, shown } => {
+                // Kept within the entry, however far an arrow or a swipe
+                // asks to go.
+                let (start, _) = self.strip_range(shown);
+                let last_start = self.pages.len().saturating_sub(shown);
+                let start = start.saturating_add_signed(by).min(last_start);
+                self.strip_scroll = Some((start, shown));
+                Task::batch([self.keep_chrome(), self.load_thumbnails()])
+            }
+            Message::ThumbnailLoaded {
+                session,
+                index,
+                handle,
+            } => {
+                if session != self.session {
+                    return Task::none();
+                }
+                self.thumbnails_inflight.remove(&index);
+                self.thumbnails.insert(index, handle);
+                self.load_thumbnails()
+            }
+            Message::ToggleFullscreen => {
+                let toggle = window::oldest().and_then(|id| {
+                    window::mode(id).then(move |mode| {
+                        window::set_mode(
+                            id,
+                            if mode == window::Mode::Fullscreen {
+                                window::Mode::Windowed
+                            } else {
+                                window::Mode::Fullscreen
+                            },
+                        )
+                    })
+                });
+                Task::batch([toggle, self.keep_chrome()])
+            }
+            Message::Tick(now) => {
+                self.now = now;
                 Task::none()
             }
             Message::ToggleChrome => {
@@ -410,8 +517,8 @@ impl Reader {
                     Task::none()
                 } else {
                     self.chrome.go_mut(true, self.now);
-                    self.chrome_shown += 1;
-                    hide_chrome_after(CHROME_VISIBLE_FOR, self.chrome_shown)
+                    self.strip_scroll = None;
+                    Task::batch([self.keep_chrome(), self.load_thumbnails()])
                 }
             }
             Message::HideChrome(shown) => {
@@ -467,8 +574,15 @@ impl Reader {
                     self.ready.clear();
                     self.cache = PageCache::new(CACHE_CAPACITY);
                     self.inflight.clear();
+                    self.thumbnails.clear();
                 }
+                // Thumbnails still decoding belong to the session ending here,
+                // and will be dropped when they land.
+                self.thumbnails_inflight.clear();
+                self.strip_scroll = None;
                 self.session += 1;
+                self.reading_since = Instant::now();
+                self.now = self.reading_since;
                 self.next = Adjacent::Unknown;
                 self.previous = Adjacent::Unknown;
                 self.popup = None;
@@ -493,7 +607,7 @@ impl Reader {
                         return task;
                     }
                 }
-                Task::none()
+                self.load_thumbnails()
             }
             ReaderCommand::Adjacent { direction, entry } => {
                 *self.adjacent_mut(direction) = match entry {
@@ -595,9 +709,94 @@ impl Reader {
         }
 
         self.current = target;
+        self.strip_scroll = None;
         self.cache.touch(target);
         self.events.send(ReaderEvent::ShowingPage { page: target });
-        self.ensure_loaded()
+        let load = self.ensure_loaded();
+        if self.chrome.value() {
+            // Turning pages with the panel up keeps it up, its strip following
+            // along.
+            Task::batch([load, self.keep_chrome(), self.load_thumbnails()])
+        } else {
+            load
+        }
+    }
+
+    /// (Re)starts the timer that hides the bars, so they stay up for the full
+    /// [`CHROME_VISIBLE_FOR`] from now. Any earlier timer is ignored when it
+    /// runs out.
+    fn keep_chrome(&mut self) -> Task<Message> {
+        self.chrome_shown += 1;
+        hide_chrome_after(CHROME_VISIBLE_FOR, self.chrome_shown)
+    }
+
+    /// Starts decoding the thumbnails the strip around the current page still
+    /// lacks, nearest first, keeping at most [`THUMB_LOADS`] in flight. Does
+    /// nothing while the panel is hidden. Pages being loaded in full are
+    /// skipped: their thumbnail comes with them.
+    fn load_thumbnails(&mut self) -> Task<Message> {
+        if !self.chrome.value() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for index in self.thumbnail_targets() {
+            if self.thumbnails_inflight.len() >= THUMB_LOADS {
+                break;
+            }
+            if self.thumbnails.contains_key(&index)
+                || self.thumbnails_inflight.contains(&index)
+                || self.inflight.contains(&index)
+                || !self.ready.contains(&index)
+            {
+                continue;
+            }
+            self.thumbnails_inflight.insert(index);
+            tasks.push(load_thumbnail_task(
+                self.session,
+                index,
+                self.pages[index].clone(),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// The pages within [`THUMB_RADIUS`] of the middle of the strip (the
+    /// current page, unless the strip was scrolled), nearest first.
+    fn thumbnail_targets(&self) -> Vec<usize> {
+        let Some(last) = self.pages.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        // A strip scrolled near the end is drawn slid back in, so its middle
+        // may lie past the last page.
+        let centre = match self.strip_scroll {
+            Some((start, shown)) => start + shown / 2,
+            None => self.current,
+        }
+        .min(last);
+        let mut targets = vec![centre];
+        for distance in 1..=THUMB_RADIUS {
+            if let Some(before) = centre.checked_sub(distance) {
+                targets.push(before);
+            }
+            if centre + distance < self.pages.len() {
+                targets.push(centre + distance);
+            }
+        }
+        targets
+    }
+
+    /// The pages `start..end` a strip with room for `capacity` thumbnails
+    /// shows: where the user scrolled it, or else around the current page.
+    /// Either way it stays within the entry, and full when it can be.
+    fn strip_range(&self, capacity: usize) -> (usize, usize) {
+        let len = self.pages.len();
+        match self.strip_scroll {
+            Some((start, _)) => {
+                let start = start.min(len.saturating_sub(capacity));
+                (start, (start + capacity).min(len))
+            }
+            None => strip_window(self.current, len, capacity),
+        }
     }
 
     /// Requests the current page plus a few neighbours, so the current one is
@@ -697,7 +896,7 @@ impl Reader {
         self.chrome.value() || self.chrome.is_animating(self.now)
     }
 
-    /// The top bar (title) and bottom bar (status) laid
+    /// The top bar (title) and bottom panel (pages strip and status) laid
     /// over the page, each slid off its edge of the window by how far the
     /// chrome is from fully shown. `None` while they're fully hidden, so
     /// nothing covers the page.
@@ -715,13 +914,11 @@ impl Reader {
             top = top.push(header);
         }
 
-        let bottom = column![self.status_bar()].width(Fill);
-
         // `opaque` keeps a tap on a bar from reaching the page-turn zones
         // underneath it.
         let top = float(opaque(chrome_bar(top)))
             .translate(move |bounds, _| Vector::new(0.0, -bounds.height * hidden));
-        let bottom = float(opaque(chrome_bar(bottom)))
+        let bottom = float(opaque(self.status_panel()))
             .translate(move |bounds, _| Vector::new(0.0, bounds.height * hidden));
 
         Some(
@@ -812,34 +1009,180 @@ impl Reader {
         Some(container(text(title).size(14)).padding(8).into())
     }
 
-    /// A thin, non-interactive status line. Navigation is by keyboard (see
-    /// [`key_message`]) or the page's click zones (see [`touch_zones`]); this reflects reading position (page and progress)
-    /// and view state (zoom, fit).
-    fn status_bar(&self) -> Element<'_, Message> {
-        let position = if self.pages.is_empty() {
-            "0 / 0".to_string()
+    /// The panel along the bottom: a fullscreen button in its corner, a strip
+    /// of page thumbnails around the current page (click one to go there,
+    /// or the arrows at its ends to turn a page), a progress bar, and how long
+    /// this entry has been read and which page is showing.
+    fn status_panel(&self) -> Element<'_, Message> {
+        let corner = row![
+            space().width(Fill),
+            icon_button(
+                FULLSCREEN,
+                32.0,
+                Some(Message::ToggleFullscreen),
+                square_button
+            )
+        ];
+
+        let progress = if self.pages.is_empty() {
+            0.0
         } else {
-            let progress = (self.current + 1) * 100 / self.pages.len();
-            format!("{} / {} ({progress}%)", self.current + 1, self.pages.len())
+            (self.current + 1) as f32 / self.pages.len() as f32
+        };
+        let progress = progress_bar(0.0..=1.0, progress)
+            .girth(4)
+            .style(|_| progress_bar::Style {
+                background: Color::from_rgba(1.0, 1.0, 1.0, 0.25).into(),
+                bar: Color::WHITE.into(),
+                border: Border::default().rounded(2),
+            });
+
+        let position = if self.pages.is_empty() {
+            "Page: 0 of 0".to_string()
+        } else {
+            format!("Page: {} of {}", self.current + 1, self.pages.len())
+        };
+        let reading = self.now.saturating_duration_since(self.reading_since);
+        let info = row![
+            text(format!("Time reading: {}", clock(reading))).size(13),
+            space().width(Fill),
+            text(position).size(13),
+        ];
+
+        container(column![corner, self.thumbnail_strip(), progress, info].spacing(12))
+            .width(Fill)
+            .padding([12, 16])
+            .style(|_| container::Style {
+                background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.65).into()),
+                text_color: Some(Color::WHITE),
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    /// The pages around the current one as thumbnails, as many as fit the
+    /// window, with round arrows over its ends to turn a page.
+    fn thumbnail_strip(&self) -> Element<'_, Message> {
+        responsive(move |size| {
+            let capacity = strip_capacity(size.width);
+            let (start, end) = self.strip_range(capacity);
+            let len = self.pages.len();
+
+            // Centred, as narrow pages leave the strip some room to spare.
+            let strip = container(
+                Row::with_children((start..end).map(|index| self.thumbnail(index)))
+                    .spacing(STRIP_SPACING)
+                    .align_y(iced::Center),
+            )
+            .center_x(size.width)
+            .clip(true);
+
+            // Each arrow scrolls by STRIP_SCROLL pages, short of the entry's
+            // ends, and is disabled once its end is on the strip.
+            let scroll = move |by| Message::ScrollStrip {
+                by,
+                shown: capacity,
+            };
+
+            // Each arrow scrolls by STRIP_SCROLL pages (short of the entry's
+            // ends, see `ScrollStrip`), and is disabled once its end is on the
+            // strip.
+            let back = (start > 0).then(|| scroll(-(STRIP_SCROLL as isize)));
+            let forward = (end < len).then(|| scroll(STRIP_SCROLL as isize));
+            // The whole entry fits: nothing to scroll, so no arrows, and no
+            // swiping either.
+            if back.is_none() && forward.is_none() {
+                return strip.into();
+            }
+
+            // `opaque`, so a click on a disabled arrow doesn't reach the
+            // thumbnail under it.
+            let arrows = row![
+                opaque(icon_button(CHEVRON_LEFT, 40.0, back, round_button)),
+                space().width(Fill),
+                opaque(icon_button(CHEVRON_RIGHT, 40.0, forward, round_button)),
+            ]
+            .align_y(iced::Center);
+
+            // A swipe moves the strip a page per thumbnail it crosses.
+            swipe(
+                stack![strip, container(arrows).center_y(Fill).width(Fill)]
+                    .width(Fill)
+                    .height(Fill),
+                THUMB_WIDTH + STRIP_SPACING,
+                scroll,
+            )
+            .into()
+        })
+        // The current page's thumbnail and its number.
+        .height(CURRENT_THUMB_HEIGHT + 24.0)
+        .into()
+    }
+
+    /// Page `index` in the strip: its thumbnail framed in black (a blank frame
+    /// until it's decoded) above its number. The current page's is larger.
+    fn thumbnail(&self, index: usize) -> Element<'_, Message> {
+        let current = index == self.current;
+        let (max_width, height) = if current {
+            (CURRENT_THUMB_WIDTH, CURRENT_THUMB_HEIGHT)
+        } else {
+            (THUMB_WIDTH, THUMB_HEIGHT)
         };
 
-        let status = format!(
-            "{position}  ·  {:.0}%  ·  {}",
-            self.zoom * 100.0,
-            self.fit.label()
-        );
+        let picture: Element<'_, Message> = match self.thumbnails.get(&index) {
+            Some(Some(handle)) => {
+                // The page scaled into the slot, so the frame hugs it.
+                let (width, height) = match handle {
+                    image::Handle::Rgba {
+                        width: w,
+                        height: h,
+                        ..
+                    } if *w > 0 && *h > 0 => {
+                        let scale = (max_width / *w as f32).min(height / *h as f32);
+                        (*w as f32 * scale, *h as f32 * scale)
+                    }
+                    _ => (max_width, height),
+                };
+                image(handle.clone())
+                    .width(width)
+                    .height(height)
+                    .content_fit(ContentFit::Contain)
+                    .into()
+            }
+            _ => space().width(max_width).height(height).into(),
+        };
+        let frame = container(picture)
+            .padding(if current { 3 } else { 2 })
+            .clip(true)
+            .style(|_| container::Style {
+                background: Some(Color::BLACK.into()),
+                border: Border::default().rounded(4),
+                ..container::Style::default()
+            });
 
-        container(text(status).size(13)).padding(8).into()
+        let number = text((index + 1).to_string()).size(11).color(if current {
+            Color::WHITE
+        } else {
+            Color::from_rgb(0.6, 0.6, 0.6)
+        });
+
+        button(column![frame, number].spacing(4).align_x(iced::Center))
+            .padding(0)
+            .style(|_, _| button::Style::default())
+            .on_press(Message::GoTo(index))
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let keyboard = keyboard::listen().filter_map(key_message);
+        let mut keyboard = keyboard::listen().filter_map(key_message);
         // Redraw every frame only while the bars are sliding.
-        let keyboard = if self.chrome.is_animating(self.now) {
-            Subscription::batch([keyboard, iced::window::frames().map(Message::Frame)])
-        } else {
-            keyboard
-        };
+        if self.chrome.is_animating(self.now) {
+            keyboard = Subscription::batch([keyboard, window::frames().map(Message::Frame)]);
+        }
+        // Move the panel's reading clock while it's up.
+        if self.chrome.value() {
+            keyboard = Subscription::batch([keyboard, Subscription::run(clock_ticks)]);
+        }
 
         match &self.events_socket {
             // Hosted: also run the duplex command channel, keyed by the socket
@@ -919,6 +1262,86 @@ fn chrome_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Messa
         .into()
 }
 
+/// How many thumbnails fit a strip `width` wide: the current page's, plus as
+/// many others as the rest of the width holds. Always at least one.
+fn strip_capacity(width: f32) -> usize {
+    let others = ((width - CURRENT_THUMB_WIDTH) / (THUMB_WIDTH + STRIP_SPACING)).floor();
+    1 + others.max(0.0) as usize
+}
+
+/// The pages `start..end` a strip holding `capacity` thumbnails shows out of
+/// `len`: centred on `current`, but slid in from either end of the entry so it
+/// stays full.
+fn strip_window(current: usize, len: usize, capacity: usize) -> (usize, usize) {
+    let start = current
+        .saturating_sub(capacity / 2)
+        .min(len.saturating_sub(capacity));
+    (start, (start + capacity).min(len))
+}
+
+/// A reading time as `mm:ss`, or `h:mm:ss` from an hour on.
+fn clock(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// A button showing the white SVG `icon` in a `size` square, styled by
+/// `style` (see [`round_button`] and [`square_button`]). Without a `message`
+/// it's disabled, its icon faded.
+fn icon_button<'a>(
+    icon: &'static [u8],
+    size: f32,
+    message: Option<Message>,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
+) -> Element<'a, Message> {
+    let opacity: f32 = if message.is_some() { 1.0 } else { 0.35 };
+    button(
+        svg(svg::Handle::from_memory(icon))
+            .width(size * 0.5)
+            .height(size * 0.5)
+            .opacity(opacity),
+    )
+    .width(size)
+    .height(size)
+    .padding(size * 0.25)
+    .style(style)
+    .on_press_maybe(message)
+    .into()
+}
+
+/// A translucent light circle, brighter under the pointer: the strip's arrows.
+fn round_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let alpha = match status {
+        button::Status::Hovered | button::Status::Pressed => 0.45,
+        button::Status::Active => 0.3,
+        button::Status::Disabled => 0.12,
+    };
+    button::Style {
+        background: Some(Color::from_rgba(1.0, 1.0, 1.0, alpha).into()),
+        border: Border::default().rounded(f32::MAX),
+        ..button::Style::default()
+    }
+}
+
+/// A dark rounded square, lighter under the pointer: the fullscreen button.
+fn square_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let alpha = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        0.25
+    } else {
+        0.12
+    };
+    button::Style {
+        background: Some(Color::from_rgba(1.0, 1.0, 1.0, alpha).into()),
+        border: Border::default().rounded(6),
+        ..button::Style::default()
+    }
+}
+
 /// The popup's note while what lies beyond the `direction` end of the entry
 /// isn't known yet.
 fn end_message(direction: Direction, noun: &str) -> String {
@@ -962,17 +1385,26 @@ fn offer_cover(offer: &Offer) -> Element<'_, Message> {
 /// bars once `after` has passed. Sleeps on its own thread, so it needs no async
 /// timer from the executor.
 fn hide_chrome_after(after: Duration, shown: u64) -> Task<Message> {
-    Task::perform(
-        async move {
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                std::thread::sleep(after);
-                let _ = tx.send(());
-            });
-            let _ = rx.await;
-        },
-        move |()| Message::HideChrome(shown),
-    )
+    Task::perform(sleep(after), move |()| Message::HideChrome(shown))
+}
+
+/// A [`Message::Tick`] every second, for as long as the subscription runs.
+fn clock_ticks() -> impl Stream<Item = Message> {
+    iced::futures::stream::unfold((), |()| async {
+        sleep(Duration::from_secs(1)).await;
+        Some((Message::Tick(Instant::now()), ()))
+    })
+}
+
+/// Waits for `duration` on a thread of its own, so it needs no async timer
+/// from the executor.
+async fn sleep(duration: Duration) {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 /// Maps an ignored keyboard event to a reader message, if it's a key we handle.
@@ -1054,15 +1486,23 @@ fn message_screen(message: &str) -> Element<'_, Message> {
 /// when the task is polled, and never on the UI thread, so a page flip doesn't
 /// block on disk I/O or image decoding.
 fn load_page_task(session: u64, index: usize, path: PathBuf) -> Task<Message> {
+    Task::perform(on_thread(move || decode_page(&path)), move |decoded| {
+        let (handle, thumbnail) = decoded.unzip();
+        Message::PageLoaded {
+            session,
+            index,
+            handle,
+            thumbnail,
+        }
+    })
+}
+
+/// Like [`load_page_task`], but for the thumbnail alone, reported as
+/// [`Message::ThumbnailLoaded`].
+fn load_thumbnail_task(session: u64, index: usize, path: PathBuf) -> Task<Message> {
     Task::perform(
-        async move {
-            let (tx, rx) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(decode_page(&path));
-            });
-            rx.await.ok().flatten()
-        },
-        move |handle| Message::PageLoaded {
+        on_thread(move || decode(&path).map(|page| rgba_handle(thumbnail_of(&page)))),
+        move |handle| Message::ThumbnailLoaded {
             session,
             index,
             handle,
@@ -1070,12 +1510,43 @@ fn load_page_task(session: u64, index: usize, path: PathBuf) -> Task<Message> {
     )
 }
 
-/// Reads a page file and decodes it to RGBA. Decodes from the file's *bytes*
-/// (format detected from content, not from whatever extension the host gave the
-/// file) and hands the renderer finished pixels, so no decoding happens while
-/// drawing a frame. Returns `None` (logged) if the file can't be read or
-/// decoded; the caller shows a placeholder.
-fn decode_page(path: &Path) -> Option<image::Handle> {
+/// Runs `work` on a thread of its own, resolving to its result (`None` if
+/// the thread died).
+async fn on_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.await.ok().flatten()
+}
+
+/// Reads and decodes a page file to RGBA, with its thumbnail for the strip.
+/// Hands the renderer finished pixels, so no decoding happens while drawing a
+/// frame. `None` (logged) if the file can't be read or decoded; the caller
+/// shows a placeholder.
+fn decode_page(path: &Path) -> Option<(image::Handle, image::Handle)> {
+    let page = decode(path)?;
+    let thumbnail = rgba_handle(thumbnail_of(&page));
+    Some((rgba_handle(page), thumbnail))
+}
+
+/// A page shrunk to [`THUMB_DECODE_HEIGHT`], keeping its aspect ratio.
+fn thumbnail_of(page: &::image::DynamicImage) -> ::image::DynamicImage {
+    page.thumbnail(u32::MAX, THUMB_DECODE_HEIGHT)
+}
+
+fn rgba_handle(picture: ::image::DynamicImage) -> image::Handle {
+    let rgba = picture.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    image::Handle::from_rgba(width, height, rgba.into_raw())
+}
+
+/// Reads and decodes a page file. Decodes from the file's *bytes* (format
+/// detected from content, not from whatever extension the host gave the
+/// file). `None` (logged) if the file can't be read or decoded.
+fn decode(path: &Path) -> Option<::image::DynamicImage> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1085,11 +1556,7 @@ fn decode_page(path: &Path) -> Option<image::Handle> {
     };
 
     match ::image::load_from_memory(&bytes) {
-        Ok(decoded) => {
-            let rgba = decoded.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            Some(image::Handle::from_rgba(width, height, rgba.into_raw()))
-        }
+        Ok(decoded) => Some(decoded),
         Err(error) => {
             eprintln!("reader: could not decode {}: {error}", path.display());
             None
@@ -1250,12 +1717,13 @@ mod tests {
     fn the_bars_stay_hidden_until_the_middle_is_tapped() {
         let mut reader = hosted_on_last_page(3);
         assert!(!shows(&reader, "One Piece  —  Volume 5"));
-        assert!(!shows(&reader, "3 / 3 (100%)  ·  100%  ·  Fit"));
+        assert!(!shows(&reader, "Page: 3 of 3"));
 
         show_chrome(&mut reader);
 
         assert!(shows(&reader, "One Piece  —  Volume 5"));
-        assert!(shows(&reader, "3 / 3 (100%)  ·  100%  ·  Fit"));
+        assert!(shows(&reader, "Page: 3 of 3"));
+        assert!(shows(&reader, "Time reading: 00:00"));
     }
 
     #[test]
@@ -1312,6 +1780,347 @@ mod tests {
         ui.point_at(iced::Point::new(800.0, 595.0));
         let _ = ui.simulate(iced_test::simulator::click());
         assert_eq!(ui.into_messages().count(), 0);
+    }
+
+    #[test]
+    fn the_strip_centres_on_the_current_page_but_stays_full_at_the_ends() {
+        assert_eq!(strip_window(10, 26, 5), (8, 13));
+        assert_eq!(strip_window(2, 26, 14), (0, 14), "the image's case");
+        assert_eq!(strip_window(25, 26, 5), (21, 26));
+        assert_eq!(strip_window(1, 3, 14), (0, 3), "fewer pages than room");
+        assert_eq!(strip_window(0, 0, 5), (0, 0));
+    }
+
+    #[test]
+    fn the_strip_holds_the_current_thumbnail_even_when_narrow() {
+        assert_eq!(strip_capacity(10.0), 1);
+        assert_eq!(strip_capacity(CURRENT_THUMB_WIDTH), 1);
+        assert_eq!(
+            strip_capacity(CURRENT_THUMB_WIDTH + 2.0 * (THUMB_WIDTH + STRIP_SPACING)),
+            3
+        );
+    }
+
+    #[test]
+    fn the_reading_clock_shows_hours_only_once_there_are_any() {
+        assert_eq!(clock(Duration::from_secs(645)), "10:45");
+        assert_eq!(clock(Duration::from_secs(3 * 3600 + 7)), "3:00:07");
+    }
+
+    /// Renders `reader` in a `width`-wide window and clicks the strip's
+    /// left or right arrow, returning what it emitted.
+    fn click_arrow(reader: &Reader, width: f32, right: bool) -> Vec<String> {
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(width, 600.0),
+            reader.view(),
+        );
+        // The panel's padding plus half an arrow in from the edge, at the
+        // height of the strip's middle (above its progress bar and info line).
+        let x = if right { width - 36.0 } else { 36.0 };
+        let y = 600.0 - 12.0 - 17.0 - 12.0 - 4.0 - 12.0 - (CURRENT_THUMB_HEIGHT + 24.0) / 2.0;
+        ui.point_at(iced::Point::new(x, y));
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages()
+            .map(|message| format!("{message:?}"))
+            .collect()
+    }
+
+    /// A window just wide enough for ten thumbnails.
+    const TEN_WIDE: f32 = 32.0 + CURRENT_THUMB_WIDTH + 9.0 * (THUMB_WIDTH + STRIP_SPACING);
+
+    #[test]
+    fn the_arrows_scroll_the_strip_four_pages_within_the_entry() {
+        assert_eq!(strip_capacity(TEN_WIDE - 32.0), 10);
+        let mut reader = reader_with(16);
+        show_chrome(&mut reader);
+        assert_eq!(reader.strip_range(10), (0, 10));
+
+        // Pages 1-10 show: the left arrow is disabled, the right one
+        // scrolls on to pages 5-14.
+        assert_eq!(click_arrow(&reader, TEN_WIDE, false), Vec::<String>::new());
+        assert_eq!(
+            click_arrow(&reader, TEN_WIDE, true),
+            ["ScrollStrip { by: 4, shown: 10 }"]
+        );
+        let _ = reader.update(Message::ScrollStrip { by: 4, shown: 10 });
+        assert_eq!(reader.strip_range(10), (4, 14));
+        assert_eq!(reader.current, 0, "scrolling doesn't turn the page");
+
+        // Only two pages are left past the strip: it stops at the last one.
+        assert_eq!(
+            click_arrow(&reader, TEN_WIDE, true),
+            ["ScrollStrip { by: 4, shown: 10 }"]
+        );
+        let _ = reader.update(Message::ScrollStrip { by: 4, shown: 10 });
+        assert_eq!(reader.strip_range(10), (6, 16));
+        assert!(
+            click_arrow(&reader, TEN_WIDE, true).is_empty(),
+            "at the end"
+        );
+
+        // And back, stopping at the first.
+        assert_eq!(
+            click_arrow(&reader, TEN_WIDE, false),
+            ["ScrollStrip { by: -4, shown: 10 }"]
+        );
+        let _ = reader.update(Message::ScrollStrip { by: -4, shown: 10 });
+        assert_eq!(
+            click_arrow(&reader, TEN_WIDE, false),
+            ["ScrollStrip { by: -4, shown: 10 }"]
+        );
+    }
+
+    /// The middle of the strip in a `width`-wide window.
+    fn strip_middle(width: f32) -> iced::Point {
+        let y = 600.0 - 12.0 - 17.0 - 12.0 - 4.0 - 12.0 - (CURRENT_THUMB_HEIGHT + 24.0) / 2.0;
+        iced::Point::new(width / 2.0, y)
+    }
+
+    /// Renders `reader` in a `width`-wide window, plays `events` with the
+    /// cursor on the middle of the strip, and returns what was emitted.
+    /// `pause` runs between all the events but the last and the last.
+    fn gesture(
+        reader: &Reader,
+        width: f32,
+        events: Vec<iced::Event>,
+        pause: Duration,
+    ) -> Vec<String> {
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(width, 600.0),
+            reader.view(),
+        );
+        ui.point_at(strip_middle(width));
+        let mut events = events;
+        let last = events.pop().expect("a gesture");
+        let _ = ui.simulate(events);
+        std::thread::sleep(pause);
+        let _ = ui.simulate([last]);
+        ui.into_messages()
+            .map(|message| format!("{message:?}"))
+            .collect()
+    }
+
+    /// A drag along the strip by `dx`, in steps of 10 pixels, with a mouse
+    /// or a finger.
+    fn drag(width: f32, dx: f32, finger: bool) -> Vec<iced::Event> {
+        use iced::{mouse, touch};
+        let from = strip_middle(width);
+        let at = |x: f32| iced::Point::new(x, from.y);
+        let id = touch::Finger(7);
+        let steps = (dx.abs() / 10.0) as usize;
+        let mut events = vec![if finger {
+            iced::Event::Touch(touch::Event::FingerPressed { id, position: from })
+        } else {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        }];
+        for step in 1..=steps {
+            let position = at(from.x + dx.signum() * 10.0 * step as f32);
+            events.push(if finger {
+                iced::Event::Touch(touch::Event::FingerMoved { id, position })
+            } else {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position })
+            });
+        }
+        let end = at(from.x + dx.signum() * 10.0 * steps as f32);
+        events.push(if finger {
+            iced::Event::Touch(touch::Event::FingerLifted { id, position: end })
+        } else {
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+        });
+        events
+    }
+
+    /// How long a drag rests before it's released, so it isn't a flick.
+    const REST: Duration = Duration::from_millis(150);
+
+    #[test]
+    fn dragging_the_strip_left_scrolls_it_a_page_per_thumbnail_without_clicking() {
+        let mut reader = reader_with(30);
+        show_chrome(&mut reader);
+        let slot = THUMB_WIDTH + STRIP_SPACING;
+
+        for finger in [false, true] {
+            let messages = gesture(&reader, TEN_WIDE, drag(TEN_WIDE, -2.5 * slot, finger), REST);
+            assert_eq!(
+                messages,
+                [
+                    "ScrollStrip { by: 1, shown: 10 }",
+                    "ScrollStrip { by: 1, shown: 10 }"
+                ],
+                "finger: {finger}"
+            );
+        }
+
+        // And right, back towards the start.
+        let messages = gesture(&reader, TEN_WIDE, drag(TEN_WIDE, 1.5 * slot, true), REST);
+        assert_eq!(messages, ["ScrollStrip { by: -1, shown: 10 }"]);
+    }
+
+    #[test]
+    fn a_flick_throws_the_strip_further() {
+        let mut reader = reader_with(30);
+        show_chrome(&mut reader);
+        let slot = THUMB_WIDTH + STRIP_SPACING;
+
+        // Released at once, still moving fast.
+        let messages = gesture(
+            &reader,
+            TEN_WIDE,
+            drag(TEN_WIDE, -1.5 * slot, true),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            messages,
+            [
+                "ScrollStrip { by: 1, shown: 10 }",
+                format!("ScrollStrip {{ by: {}, shown: 10 }}", swipe::FLICK_PAGES).as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tap_or_a_wobble_on_the_strip_still_clicks_its_thumbnail() {
+        let mut reader = reader_with(30);
+        show_chrome(&mut reader);
+
+        let messages = gesture(&reader, TEN_WIDE, drag(TEN_WIDE, 0.0, true), REST);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].starts_with("GoTo("), "{messages:?}");
+
+        // Under the drag threshold.
+        let messages = gesture(&reader, TEN_WIDE, drag(TEN_WIDE, -5.0, false), REST);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].starts_with("GoTo("), "{messages:?}");
+    }
+
+    #[test]
+    fn the_wheel_or_a_touchpad_scrolls_the_strip() {
+        use iced::mouse::{Event::WheelScrolled, ScrollDelta};
+        let mut reader = reader_with(30);
+        show_chrome(&mut reader);
+        let wheel = |delta| vec![iced::Event::Mouse(WheelScrolled { delta })];
+
+        // A notch down, or a touchpad swiped left: towards the end.
+        let down = wheel(ScrollDelta::Lines { x: 0.0, y: -1.0 });
+        assert_eq!(
+            gesture(&reader, TEN_WIDE, down, Duration::ZERO),
+            ["ScrollStrip { by: 1, shown: 10 }"]
+        );
+        let left = wheel(ScrollDelta::Pixels { x: -90.0, y: 0.0 });
+        assert_eq!(
+            gesture(&reader, TEN_WIDE, left, Duration::ZERO),
+            ["ScrollStrip { by: 2, shown: 10 }"]
+        );
+        let up = wheel(ScrollDelta::Lines { x: 0.0, y: 1.0 });
+        assert_eq!(
+            gesture(&reader, TEN_WIDE, up, Duration::ZERO),
+            ["ScrollStrip { by: -1, shown: 10 }"]
+        );
+    }
+
+    #[test]
+    fn a_swipe_past_either_end_stops_there() {
+        let mut reader = reader_with(16);
+        show_chrome(&mut reader);
+
+        let _ = reader.update(Message::ScrollStrip { by: -3, shown: 10 });
+        assert_eq!(reader.strip_range(10), (0, 10));
+        let _ = reader.update(Message::ScrollStrip { by: 100, shown: 10 });
+        assert_eq!(reader.strip_range(10), (6, 16));
+        let _ = reader.update(Message::ScrollStrip { by: 1, shown: 10 });
+        assert_eq!(reader.strip_range(10), (6, 16));
+    }
+
+    #[test]
+    fn an_entry_that_fits_the_strip_shows_no_arrows() {
+        // Ten pages, exactly filling the strip: the first and last
+        // thumbnails lie where the arrows would be, and get the clicks.
+        let mut reader = reader_with(10);
+        show_chrome(&mut reader);
+
+        assert_eq!(click_arrow(&reader, TEN_WIDE, false), ["GoTo(0)"]);
+        assert_eq!(click_arrow(&reader, TEN_WIDE, true), ["GoTo(9)"]);
+
+        // One more page and they're back, the left one disabled.
+        let mut reader = reader_with(11);
+        show_chrome(&mut reader);
+        assert_eq!(click_arrow(&reader, TEN_WIDE, false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_scrolled_strip_stays_put_for_a_thumbnail_click_but_not_a_page_turn() {
+        let mut reader = reader_with(30);
+        show_chrome(&mut reader);
+        let _ = reader.update(Message::ScrollStrip { by: 12, shown: 10 });
+
+        let _ = reader.update(Message::GoTo(15));
+        assert_eq!(reader.strip_range(10), (12, 22));
+
+        let _ = reader.update(Message::Next);
+        assert_eq!(reader.strip_range(10), (11, 21), "centred on page 17");
+    }
+
+    #[test]
+    fn a_strip_scrolled_past_the_end_of_a_short_entry_stays_in_it() {
+        let mut reader = reader_with(3);
+        let _ = reader.update(Message::ScrollStrip { by: 40, shown: 10 });
+        assert_eq!(reader.strip_range(10), (0, 3));
+        assert_eq!(reader.strip_range(2), (0, 2), "clamped as it arrived");
+
+        let mut empty = reader_with(0);
+        let _ = empty.update(Message::ScrollStrip { by: 4, shown: 10 });
+        assert_eq!(empty.strip_range(10), (0, 0));
+        assert!(empty.thumbnail_targets().is_empty());
+    }
+
+    #[test]
+    fn clicking_a_thumbnail_goes_to_its_page() {
+        let mut reader = reader_with(5);
+        show_chrome(&mut reader);
+
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(900.0, 600.0),
+            reader.view(),
+        );
+        let _ = ui.click("4");
+        let messages: Vec<_> = ui
+            .into_messages()
+            .map(|message| format!("{message:?}"))
+            .collect();
+        assert_eq!(messages, ["GoTo(3)"]);
+
+        let _ = reader.update(Message::GoTo(3));
+        assert_eq!(reader.current, 3);
+        assert!(shows(&reader, "Page: 4 of 5"));
+    }
+
+    #[test]
+    fn thumbnails_load_only_with_the_panel_up_a_few_at_a_time() {
+        let mut reader = reader_with(30);
+        reader.current = 15;
+        assert!(
+            reader.load_thumbnails().units() == 0,
+            "hidden panel, no loads"
+        );
+
+        show_chrome(&mut reader);
+        assert_eq!(reader.thumbnails_inflight.len(), THUMB_LOADS);
+        assert!(
+            reader.thumbnails_inflight.contains(&15),
+            "current page first"
+        );
+
+        // Each one landing starts the next, nearest the current page first.
+        let _ = reader.update(Message::ThumbnailLoaded {
+            session: reader.session,
+            index: 15,
+            handle: Some(fake_handle()),
+        });
+        assert_eq!(reader.thumbnails_inflight.len(), THUMB_LOADS);
+        assert!(reader.thumbnails_inflight.contains(&16));
     }
 
     #[test]
@@ -1424,10 +2233,12 @@ mod tests {
             session: reader.session,
             index: 1,
             handle: Some(fake_handle()),
+            thumbnail: Some(fake_handle()),
         });
 
         assert!(reader.cache.contains(1));
         assert!(!reader.inflight.contains(&1));
+        assert!(matches!(reader.thumbnails.get(&1), Some(Some(_))));
     }
 
     #[test]
@@ -1439,6 +2250,7 @@ mod tests {
             session: reader.session,
             index: 1,
             handle: None,
+            thumbnail: None,
         });
 
         assert!(!reader.cache.contains(1));
@@ -1690,8 +2502,10 @@ mod tests {
             session: old_session,
             index: 1,
             handle: Some(fake_handle()),
+            thumbnail: Some(fake_handle()),
         });
         assert!(!reader.cache.contains(1));
+        assert!(!reader.thumbnails.contains_key(&1));
     }
 
     #[test]
