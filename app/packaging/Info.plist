@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the Info.plist cargo-packager generates for Komasabi.app
+  (`info-plist-path` under [package.metadata.packager.macos] in app/Cargo.toml).
+  Its top-level keys are added to, or replace, the generated ones.
+-->
+<plist version="1.0">
+<dict>
+	<!-- Shown when macOS asks to allow local network access, which reaching a
+	     Kavita/Komga/Suwayomi/OPDS server on the LAN needs. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Komasabi needs local network access to connect to your server on the local network.</string>
+</dict>
+</plist>

@@ -39,7 +39,8 @@ jobs:
             os: macos-latest
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             target: universal-apple-darwin
-            formats: app,dmg
+            # The .dmg is made by the Installers step, from the signed .app.
+            formats: app
 
     steps:
       - uses: actions/checkout@v5
@@ -126,11 +127,22 @@ jobs:
           # downloads from the release.
           find ../target/packager -maxdepth 1 -type f \
             \( -name '*.deb' -o -name '*.AppImage' -o -name 'komasabi_*.tar.gz' -o -name PKGBUILD \
-               -o -name '*-setup.exe' -o -name '*.dmg' \) \
+               -o -name '*-setup.exe' \) \
             -exec cp {} ../dist/ \;
-          # A .app is a folder, so it ships zipped (the .dmg holds the same app).
           if [ -d ../target/packager/Komasabi.app ]; then
-            (cd ../target/packager && ditto -c -k --keepParent Komasabi.app "../../dist/Komasabi-$MATRIX_NAME.app.zip")
+            # A .app is a folder, so it ships zipped, and in a .dmg.
+            (cd ../target/packager && ditto -c -k --keepParent Komasabi.app "../../dist/komasabi-$MATRIX_NAME.app.zip")
+            # The .dmg is left unsigned, so it's made here: cargo-packager's
+            # would be ad-hoc signed along with the .app, and Gatekeeper refuses
+            # to open a downloaded disk image with an ad-hoc signature, while an
+            # unsigned one mounts (the app inside is still checked on launch).
+            version=$(cargo metadata --format-version 1 --no-deps \
+              | jq -r '.packages[] | select(.name == "komasabi") | .version')
+            staging=$(mktemp -d)
+            ditto ../target/packager/Komasabi.app "$staging/Komasabi.app"
+            ln -s /Applications "$staging/Applications"
+            hdiutil create -volname Komasabi -srcfolder "$staging" -format UDZO -ov \
+              "../dist/komasabi_${version}_universal.dmg"
           fi
           ls -l ../dist
         env:
@@ -148,7 +160,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: komasabi-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 

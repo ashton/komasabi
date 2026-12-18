@@ -20,10 +20,15 @@ category = "GraphicsAndDesign"
 license-file = "../LICENSE"
 icons = ["assets/komasabi-icon.png"]
 
-# Ad-hoc signed ("-", no Apple Developer ID): cargo-packager signs the .app
-# and the .dmg. Notarization is skipped, as it needs a Developer ID.
+# Ad-hoc signed ("-", no Apple Developer ID): cargo-packager signs the .app.
+# Notarization is skipped, as it needs a Developer ID. The .dmg is made from
+# the .app by the release workflow, unsigned: cargo-packager's would be
+# ad-hoc signed too, which Gatekeeper refuses to open once downloaded.
 [package.metadata.packager.macos]
 signing-identity = "-"
+# Keys merged into the .app's generated Info.plist (before it's signed), e.g.
+# the local network permission prompt's text.
+info-plist-path = "packaging/Info.plist"
 
 [package.metadata.packager.nsis]
 installer-icon = "assets/komasabi.ico"
