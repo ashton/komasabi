@@ -5,6 +5,39 @@ All notable changes to Komasabi are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- A Library of the volumes and chapters you add from your sources. Home lists its series; reading
+  an item opens it on the last page read and moves its progress on, and items from Kavita, Komga
+  and Suwayomi sync their read state from the source whenever the Library loads.
+- Downloads for reading offline: a series' or an entry's "⋮" menu downloads it, and a new
+  Downloads screen lists what's downloaded, to read or remove. A downloaded entry opens from its
+  folder, even when its source can't be reached.
+- Sources can be removed, after an inline confirmation, along with the items added from them.
+- Entry cards show their read state: read covers are dimmed and in-progress ones get a progress
+  bar.
+- The reader offers the next entry at the end of one, and the previous at its start, and moves on
+  to it in the same window.
+- The reader's panel (tap the middle of the page) has a strip of page thumbnails to jump through,
+  scrolled with its arrows or by swiping, a progress bar, the time spent reading, the page number
+  and a fullscreen toggle.
+- `kavita-client` and `komga-client` list collections and reading lists.
+
+### Changed
+
+- Sources are browsed live instead of synced: opening one lists its collections (Kavita and Komga
+  libraries, collections and reading lists, Suwayomi categories, OPDS feeds, a local folder) and
+  opening a collection lists its series. Local folders are now a source type of their own; a
+  migration turns existing local libraries into local-folder sources and drops the sync jobs.
+- Top-bar Back buttons are a chevron.
+
+### Fixed
+
+- Cached covers of the next entry failed to load in the reader.
+- Migrations that rebuild tables no longer trip over foreign-key constraints.
+
 ## [0.1.3] - 2026-11-02
 
 ### Added
@@ -62,6 +95,7 @@ First release.
 - Release binaries for Linux, Windows and a universal macOS build.
 - Standalone client crates: `kavita-client`, `komga-client`, `opds-client`, `suwayomi-client`.
 
+[0.2.0]: https://github.com/ashton/komasabi/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/ashton/komasabi/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/ashton/komasabi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ashton/komasabi/compare/v0.1.0...v0.1.1
