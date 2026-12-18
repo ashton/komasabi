@@ -28,6 +28,13 @@ The workspace crates:
   --events <socket>` (`reader_launch::READER_SUBCOMMAND`, handled first thing in `main`), so
   `cargo install komasabi` is one self-contained binary. The crate's own `komasabi-reader` binary is a
   one-line wrapper for running the reader on its own (`mise run cargo:run-reader <dir>`).
+  `komasabi_reader::panels::detect_panels` finds a page's panels in reading order (left to right,
+  or right to left for manga), for reading panel by panel. It's model-free: a recursive XY-cut along
+  gutters of the page edge's dominant colour, with a second pass against a frame's colour (black
+  gutters inside a white margin) and gutters that art bleeds into. Slanted or overlapping layouts
+  come out merged rather than split, though dark art on a black page can break into its bright bits. It isn't wired into the viewer yet. Check it on real pages with
+  `cargo run --release -p komasabi-reader --example panels -- [--rtl] --out <dir> <image>...`, which
+  saves each page with its panels outlined, red first.
 
 ## Commands
 
@@ -76,7 +83,9 @@ configured under `[package.metadata.packager]` in `app/Cargo.toml`; it packages 
 the Windows executable's icon. Linux also gets an `.rpm` from `cargo generate-rpm -p app`
 (`[package.metadata.generate-rpm]`). Every Linux package installs `app/packaging/komasabi.desktop`. The
 pacman `PKGBUILD` that cargo-packager writes would install its own source tarball at `/`, so
-`app/packaging/patch-pkgbuild.sh` fixes it and points its source at the GitHub release. The Linux job
+`app/packaging/patch-pkgbuild.sh` fixes it and points its source at the GitHub release. The macOS
+`.app` and `.dmg` are ad-hoc signed (no Developer ID) by cargo-packager itself, through
+`signing-identity = "-"` under `[package.metadata.packager.macos]`. The Linux job
 runs on Ubuntu 22.04 so the binary only needs glibc 2.35. Locally: `cd app && cargo build --release && cargo packager --release
 -f deb,appimage`.
 

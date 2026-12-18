@@ -20,6 +20,11 @@ category = "GraphicsAndDesign"
 license-file = "../LICENSE"
 icons = ["assets/komasabi-icon.png"]
 
+# Ad-hoc signed ("-", no Apple Developer ID): cargo-packager signs the .app
+# and the .dmg. Notarization is skipped, as it needs a Developer ID.
+[package.metadata.packager.macos]
+signing-identity = "-"
+
 [package.metadata.packager.nsis]
 installer-icon = "assets/komasabi.ico"
 
